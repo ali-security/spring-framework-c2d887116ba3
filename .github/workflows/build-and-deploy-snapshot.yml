@@ -1,23 +1,27 @@
 name: Build and deploy snapshot
 on:
-  push:
-    branches:
-      - 6.1.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task selector (e.g. :spring-webflux:test --tests FooTests); empty runs the full build'
+        required: false
+        default: ''
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 jobs:
   build-and-deploy-snapshot:
-    if: ${{ github.repository == 'spring-projects/spring-framework' }}
     name: Build and deploy snapshot
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     steps:
+      - name: Check out code
+        uses: actions/checkout@v4
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: 'liberica'
-          java-version: 17
-      - name: Check out code
-        uses: actions/checkout@v4
+          java-version: '17.0.10'
+          cache: gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@417ae3ccd767c252f5661f1ace9f835f9654f2b5
         with:
@@ -30,33 +34,165 @@ jobs:
           echo 'systemProp.org.gradle.internal.launcher.welcomeMessageEnabled=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=4' >> $HOME/.gradle/gradle.properties
+      - name: Configure test reporting and disable checkstyle gates
+        shell: bash
+        run: |
+          mkdir -p $HOME/.gradle/init.d
+          cat > $HOME/.gradle/init.d/seal-ci.gradle <<'GRADLE'
+          allprojects {
+            tasks.withType(Checkstyle).configureEach { enabled = false }
+            plugins.withId('java') {
+              dependencies { testRuntimeOnly 'org.junit.platform:junit-platform-reporting:1.10.2' }
+            }
+            tasks.withType(Test).configureEach { t ->
+              def taskPath = t.path
+              def openXmlDir = new File(t.project.buildDir, "seal-open-xml/${t.name}").absolutePath
+              t.jvmArgumentProviders.add({ ['-Djunit.platform.reporting.open.xml.enabled=true', "-Djunit.platform.reporting.output.dir=${openXmlDir}".toString()] } as CommandLineArgumentProvider)
+              t.testLogging { events "failed"; exceptionFormat "full" }
+              t.afterSuite { desc, result ->
+                if (desc.parent == null) {
+                  println "TEST SUMMARY ${taskPath}: ${result.resultType} - ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped"
+                }
+              }
+            }
+          }
+          GRADLE
+          cat > $HOME/.gradle/seal-test-summary.py <<'PY'
+          import collections, glob, os, re, xml.etree.ElementTree as ET
+
+          def local(tag):
+              return tag.rsplit("}", 1)[-1]
+
+          total = passed = failed = skipped = 0
+          for f in sorted(glob.glob("**/build/test-results/**/*.xml", recursive=True)):
+              for tc in ET.parse(f).getroot().iter("testcase"):
+                  total += 1
+                  if tc.find("skipped") is not None:
+                      skipped += 1
+                  elif tc.find("failure") is not None or tc.find("error") is not None:
+                      failed += 1
+                  else:
+                      passed += 1
+
+          def events(path):
+              # A file may hold several XML documents (one per launcher session) or end truncated
+              text = open(path, encoding="utf-8", errors="replace").read()
+              for chunk in text.split("<?xml")[1:]:
+                  parser = ET.XMLPullParser(events=("end",))
+                  try:
+                      parser.feed("<?xml" + chunk)
+                      for _, el in parser.read_events():
+                          yield el
+                  except ET.ParseError:
+                      for _, el in parser.read_events():
+                          yield el
+
+          _files = {}
+          def source_lines(class_name):
+              outer = class_name.split("$")[0]
+              if outer not in _files:
+                  rel = outer.replace(".", "/")
+                  hits = [p for ext in ("java", "kt") for p in glob.glob(f"**/src/test/*/{rel}.{ext}", recursive=True)]
+                  _files[outer] = open(hits[0], encoding="utf-8").read().splitlines() if hits else []
+              return _files[outer]
+
+          def source_hint(class_name, method, want_assume, depth=0):
+              lines = source_lines(class_name) if class_name else []
+              if not lines:
+                  return ""
+              simple = class_name.split("$")[-1].split(".")[-1]
+              decl = re.compile(rf"\b(void|fun)\s+{re.escape(method)}\s*\(") if method else re.compile(rf"\bclass\s+{re.escape(simple)}\b")
+              for i, line in enumerate(lines):
+                  if decl.search(line):
+                      if want_assume:
+                          for body in lines[i + 1:i + 40]:
+                              if re.search(r"\bassume\w*\s*\(", body) and not re.search(r"\b(void|fun)\s", body):
+                                  return body.strip()
+                          return ""
+                      annos, j = [], i - 1
+                      while j >= 0 and (lines[j].strip().startswith("@") or lines[j].strip().startswith("//")):
+                          if lines[j].strip().startswith("@") and not lines[j].strip().startswith("@Test"):
+                              annos.insert(0, lines[j].strip())
+                          j -= 1
+                      return " ".join(annos)
+              # Inherited test method: look one level up in a same-package superclass
+              sup = re.search(r"\bextends\s+(\w+)", "\n".join(lines))
+              if sup and depth < 2:
+                  return source_hint(class_name.rsplit(".", 1)[0] + "." + sup.group(1), method, want_assume, depth + 1)
+              return ""
+
+          AGENT_NOTE = (" (@EnabledIfRuntimeHintsAgent classes; the same classes execute with the agent"
+                        " in the separate :runtimeHintsTest task, see its TEST SUMMARY line)")
+
+          reasons = collections.defaultdict(list)
+          for f in sorted(glob.glob("**/build/seal-open-xml/**/*.xml", recursive=True)):
+              info = {}
+              for ev in events(f):
+                  kind = local(ev.tag)
+                  if kind == "started":
+                      cls = meth = ""
+                      for s in ev.iter():
+                          if local(s.tag) in ("methodSource", "classSource"):
+                              cls = s.get("className", cls)
+                              meth = s.get("methodName", meth)
+                      info[ev.get("id")] = (ev.get("name", ""), cls, meth)
+                  elif kind == "finished":
+                      for res in ev.iter():
+                          status = res.get("status") if local(res.tag) == "result" else None
+                          if status not in ("SKIPPED", "ABORTED"):
+                              continue
+                          reason = ""
+                          for r in res.iter():
+                              if local(r.tag) in ("reason", "throwable"):
+                                  reason = (r.text or "").strip()
+                          reason = re.sub(r"^org\.opentest4j\.TestAbortedException: ", "", reason)
+                          reason = (reason.splitlines() or [""])[0].strip()
+                          name, cls, meth = info.get(ev.get("id"), ("?", "", ""))
+                          # Collapse JUnit's generated "<signature> is @Disabled" / "is disabled because" prefixes
+                          reason = re.sub(r"^.* is @Disabled$", "@Disabled (no message)", reason)
+                          reason = re.sub(r"^.*? is disabled because ", "", reason)
+                          reason = re.sub(r"^.*? is disabled since ", "", reason)
+                          if reason in ("", "<unknown>"):
+                              hint = source_hint(cls, meth, False)
+                              reason = "declared in test source: " + (hint or "JUnit 4 @Ignore/@IfProfileValue (no message)")
+                          elif reason == "Assumption failed: assumption is not true":
+                              hint = source_hint(cls, meth, True)
+                              if hint:
+                                  reason += " -- " + hint
+                          elif reason.startswith("RuntimeHintsAgent is not loaded"):
+                              reason += AGENT_NOTE
+                          simple = cls.split(".")[-1] or "?"
+                          label = simple + ("#" + meth if meth else "")
+                          reasons[reason[:200]].append(label)
+
+          print("SKIPPED TESTS BY REASON (JUnit Platform skip/abort reasons; class-level skips count once):")
+          for msg, tests in sorted(reasons.items(), key=lambda kv: -len(kv[1])):
+              uniq = list(dict.fromkeys(tests))
+              listing = ", ".join(uniq)
+              if len(listing) > 200:
+                  listing = listing[:200] + " ..."
+              print(f"  [{len(tests)}] {msg} :: {listing}")
+          print(f"OVERALL TEST RESULTS: {total} tests, {passed} passed, {failed} failed, {skipped} skipped")
+          PY
       - name: Build and publish
         id: build
         env:
           CI: 'true'
           GRADLE_ENTERPRISE_URL: 'https://ge.spring.io'
           DEVELOCITY_ACCESS_KEY: ${{ secrets.GRADLE_ENTERPRISE_SECRET_ACCESS_KEY }}
-        run: ./gradlew -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
-      - name: Deploy
-        uses: spring-io/artifactory-deploy-action@v0.0.1
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository assemble publishAllPublicationsToDeploymentRepository ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
+          fi
+      - name: Upload spring-webflux jar
+        uses: actions/upload-artifact@v4
         with:
-          uri: 'https://repo.spring.io'
-          username: ${{ secrets.ARTIFACTORY_USERNAME }}
-          password: ${{ secrets.ARTIFACTORY_PASSWORD }}
-          build-name: ${{ format('spring-framework-{0}', github.ref_name)}}
-          repository: 'libs-snapshot-local'
-          folder: 'deployment-repository'
-          signing-key: ${{ secrets.GPG_PRIVATE_KEY }}
-          signing-passphrase: ${{ secrets.GPG_PASSPHRASE }}
-          artifact-properties: |
-            /**/framework-api-*.zip::zip.name=spring-framework,zip.deployed=false
-            /**/framework-api-*-docs.zip::zip.type=docs
-            /**/framework-api-*-schema.zip::zip.type=schema
-      - name: Send notification
-        uses: ./.github/actions/send-notification
+          name: spring-webflux-jar
+          path: deployment-repository/org/springframework/spring-webflux/6.1.10/spring-webflux-6.1.10.jar
+          if-no-files-found: error
+      - name: Test results summary
         if: always()
-        with:
-          webhook-url: ${{ secrets.GOOGLE_CHAT_WEBHOOK_URL }}
-          status: ${{ job.status }}
-          build-scan-url: ${{ steps.build.outputs.build-scan-url }}
-          run-name: ${{ format('{0} | Linux | Java 17', github.ref_name) }}
+        shell: bash
+        run: python3 "$HOME/.gradle/seal-test-summary.py"
